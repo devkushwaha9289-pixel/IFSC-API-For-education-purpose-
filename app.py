@@ -1,8 +1,9 @@
 import logging
 import sys
 import re
-import json
+import time
 from datetime import datetime
+from functools import lru_cache
 from flask import Flask, request, jsonify
 import requests
 from requests.adapters import HTTPAdapter
@@ -22,8 +23,8 @@ app = Flask(__name__)
 
 # ------------------ Static Key Store ------------------
 STATIC_KEYS = {
-    "@owner": {"expiry": "2026-08-16"},
-    "OWNER@VILLAGEE94": {"expiry": "2050-12-31"}
+    "@owner": {"expiry": "2026-08-16"},   # Updated expiry
+    "DEMO2DAY": {"expiry": "2026-04-25"}
 }
 
 # Fixed values for response enrichment
@@ -315,26 +316,125 @@ def fetch_vehicle_info(reg):
 
     return result, images
 
-# ------------------ UPI Info Helpers ------------------
+# ------------------ Instagram Info ------------------
+@lru_cache(maxsize=1024)
+def fetch_instagram_profile(username, proxy=None):
+    """Fetch Instagram profile data using the internal API"""
+    url = f"https://i.instagram.com/api/v1/users/web_profile_info/?username={username}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "x-ig-app-id": "936619743392459",
+        "Referer": f"https://www.instagram.com/{username}/",
+    }
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+
+    backoff = 1
+    for attempt in range(4):
+        try:
+            resp = session.get(url, headers=headers, timeout=10, proxies=proxies)
+            if resp.status_code == 200:
+                return resp.json()
+            elif resp.status_code in (429, 403):
+                # rate limited or blocked
+                time.sleep(backoff)
+                backoff *= 2
+            elif resp.status_code == 404:
+                return {"error": "not_found", "status_code": 404}
+            else:
+                return {
+                    "error": "http_error",
+                    "status_code": resp.status_code,
+                    "body": resp.text[:500],
+                }
+        except requests.RequestException:
+            time.sleep(backoff)
+            backoff *= 2
+    return {"error": "request_failed"}
+
+def parse_instagram_data(data):
+    """Parse raw Instagram data into a structured dictionary"""
+    if data is None:
+        return None
+    if "error" in data:
+        return data
+
+    try:
+        user = data.get("data", {}).get("user") or data.get("user") or data.get("data")
+        if not user:
+            return {"error": "user_not_found", "raw": data}
+
+        out = {
+            "id": user.get("id"),
+            "username": user.get("username"),
+            "full_name": user.get("full_name"),
+            "biography": user.get("biography"),
+            "is_private": user.get("is_private"),
+            "is_verified": user.get("is_verified"),
+            "profile_pic_url": user.get("profile_pic_url_hd") or user.get("profile_pic_url"),
+            "followers_count": (
+                user.get("edge_followed_by", {}).get("count")
+                or user.get("followers_count")
+            ),
+            "following_count": (
+                user.get("edge_follow", {}).get("count")
+                or user.get("following_count")
+            ),
+            "media_count": (
+                user.get("media_count")
+                or user.get("edge_owner_to_timeline_media", {}).get("count")
+            ),
+            "recent_media": [],
+        }
+
+        media = user.get("edge_owner_to_timeline_media") or user.get("media") or {}
+        edges = media.get("edges") or media.get("items") or []
+        for e in edges[:8]:
+            node = e.get("node") if isinstance(e, dict) and e.get("node") else e
+            if not node:
+                continue
+            caption = None
+            if node.get("edge_media_to_caption"):
+                caption_edges = node["edge_media_to_caption"].get("edges") or []
+                if caption_edges and "node" in caption_edges[0]:
+                    caption = caption_edges[0]["node"].get("text")
+            else:
+                caption = node.get("caption")
+
+            out["recent_media"].append({
+                "id": node.get("id"),
+                "shortcode": node.get("shortcode"),
+                "display_url": node.get("display_url") or node.get("display_src"),
+                "taken_at": node.get("taken_at_timestamp") or node.get("taken_at"),
+                "caption": caption,
+            })
+        return out
+    except Exception as e:
+        return {"error": "parse_error", "details": str(e), "raw": data}
+
+# ------------------ UPI Info ------------------
+# Internal constants - not exposed to users
+_HALFBLOOD_URL = 'https://halfblood.famapp.in/vpa/verifyExt'
+_RAZORPAY_IFSC_URL = 'https://ifsc.razorpay.com/'
+_UPI_HEADERS = {
+    'User-Agent': 'A015 | Android 15 | Dalvik/2.1.0 | Tetris | 318D0D6589676E17F88CCE03A86C2591C8EBAFBA |  (Build -1) | 3DB5HIEMMG',
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+    'authorization': 'Token eyJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwiZXBrIjp7Imt0eSI6Ik9LUCIsImNydiI6Ilg0NDgiLCJ4IjoiZldEV2hlWTRyUXZRdzJQT0NCWWJpcFN6ZmJaczFPZFktWGcwZ25ORFV4VDVVNnV3TjhCLUw0Rm9PU1JQMGhKWVoyX1FiTnJqQ0s0In0sImFsZyI6IkVDREgtRVMifQ..YomDRfMtMXcQvvY5zqo1Rw.hgxy4MfXnzkqq8Xc31sYov9ggEovQJ7CebQnmeQ1RnyJBy52kHi_1kcEwX82oYZIuQaZ8FFSqIqCoIxrVJrqQflHF_ZjaU4lhwcoAV-l2_9vMjMe31FpZ9iXe56SxIGi3wEIDDyMnzWYW8N41An_srXEXj-y5nI-p1k4NEh_Ld0QwtLW4oR0NWJjySEhaeJy09H3EEZ9paJmlJPK2fKpaQ0k7eBKq6Ltib_l7kMmSJ5V7qnl5FX20mz-0IjkSa3BIOvfrkQg_TrzjzGg3l7B7g.QdQj098-_lKf08lxXEL3raDrj6gHHEYQjMAJ_7W1mPo'
+}
+
 def fetch_upi_details(upi_id):
     """Fetch UPI details using Halfblood and Razorpay APIs"""
-    halfblood_url = 'https://halfblood.famapp.in/vpa/verifyExt'
-    razorpay_ifsc_url = 'https://ifsc.razorpay.com/'
-    headers = {
-        'User-Agent': 'A015 | Android 15 | Dalvik/2.1.0 | Tetris | 318D0D6589676E17F88CCE03A86C2591C8EBAFBA |  (Build -1) | 3DB5HIEMMG',
-        'Accept': 'application/json',
-        'Content-Type': 'application/json',
-        'authorization': 'Token eyJlbmMiOiJBMjU2Q0JDLUhTNTEyIiwiZXBrIjp7Imt0eSI6Ik9LUCIsImNydiI6Ilg0NDgiLCJ4IjoiZldEV2hlWTRyUXZRdzJQT0NCWWJpcFN6ZmJaczFPZFktWGcwZ25ORFV4VDVVNnV3TjhCLUw0Rm9PU1JQMGhKWVoyX1FiTnJqQ0s0In0sImFsZyI6IkVDREgtRVMifQ..YomDRfMtMXcQvvY5zqo1Rw.hgxy4MfXnzkqq8Xc31sYov9ggEovQJ7CebQnmeQ1RnyJBy52kHi_1kcEwX82oYZIuQaZ8FFSqIqCoIxrVJrqQflHF_ZjaU4lhwcoAV-l2_9vMjMe31FpZ9iXe56SxIGi3wEIDDyMnzWYW8N41An_srXEXj-y5nI-p1k4NEh_Ld0QwtLW4oR0NWJjySEhaeJy09H3EEZ9paJmlJPK2fKpaQ0k7eBKq6Ltib_l7kMmSJ5V7qnl5FX20mz-0IjkSa3BIOvfrkQg_TrzjzGg3l7B7g.QdQj098-_lKf08lxXEL3raDrj6gHHEYQjMAJ_7W1mPo'
-    }
     try:
         # Step 1: Call Halfblood API
         payload = {"upi_string": f"upi://pay?pa={upi_id}"}
-        resp = session.post(halfblood_url, json=payload, headers=headers, timeout=10)
+        resp = session.post(_HALFBLOOD_URL, json=payload, headers=_UPI_HEADERS, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         vpa_info = data.get('data', {}).get('verify_vpa_resp')
         if not vpa_info:
-            return {"error": "'verify_vpa_resp' object not found in FamPay response."}
+            return {"error": "UPI details not found"}
 
         vpa_details = {
             "name": vpa_info.get("name"),
@@ -344,18 +444,18 @@ def fetch_upi_details(upi_id):
         ifsc_code = vpa_details.get("ifsc")
         result = {"vpa_details": vpa_details, "bank_details_raw": None}
 
-        # Step 2: Fetch bank details from Razorpay IFSC
+        # Step 2: Fetch bank details from Razorpay IFSC (if available)
         if ifsc_code:
             try:
-                bank_resp = session.get(f"{razorpay_ifsc_url}{ifsc_code}", timeout=10)
+                bank_resp = session.get(f"{_RAZORPAY_IFSC_URL}{ifsc_code}", timeout=10)
                 bank_resp.raise_for_status()
                 result["bank_details_raw"] = bank_resp.json()
-            except Exception as e:
-                result["bank_details_raw"] = {"warning": f"Razorpay returned error: {str(e)}"}
+            except Exception:
+                result["bank_details_raw"] = None  # silently ignore bank details failure
         return result
     except Exception as e:
         logger.error(f"UPI fetch error: {e}")
-        return {"error": f"FamPay API call failed: {str(e)}"}
+        return {"error": "Failed to fetch UPI details"}
 
 # ------------------ Routes ------------------
 
@@ -545,7 +645,36 @@ def vehicle_info():
     response_obj = enrich_response(response_obj, key)
     return jsonify(response_obj)
 
-# ------------------ UPI Info Route ------------------
+# ------------------ Instagram Route ------------------
+@app.route('/insta', methods=['GET'])
+def insta_info():
+    key = request.args.get('key')
+    username = request.args.get('username')
+    proxy = request.args.get('proxy')  # optional
+
+    if not key:
+        return error_response("Missing API Key")
+    valid, expiry, err_msg = validate_api_key(key)
+    if not valid:
+        return error_response(err_msg, 401 if "Expired" in err_msg else 400)
+    if not username:
+        return error_response("Missing 'username' parameter")
+
+    raw_data = fetch_instagram_profile(username, proxy=proxy)
+    parsed = parse_instagram_data(raw_data)
+
+    if parsed is None:
+        return error_response("No response from Instagram", 502)
+
+    if isinstance(parsed, dict) and "error" in parsed:
+        status = parsed.get("status_code", 400)
+        return jsonify(parsed), status
+
+    response = parsed
+    response = enrich_response(response, key)
+    return jsonify(response)
+
+# ------------------ UPI Route ------------------
 @app.route('/upi', methods=['GET'])
 def upi_info():
     start_time = datetime.now()
@@ -569,7 +698,7 @@ def upi_info():
             "code": 400,
             "searched_upi": upi_id,
             "response_time": response_time,
-            "message": result["error"]
+            "message": result["error"]  # generic message
         }
         error_obj = enrich_response(error_obj, key)
         return jsonify(error_obj), 400
