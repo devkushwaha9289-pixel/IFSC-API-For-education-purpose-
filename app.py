@@ -23,7 +23,7 @@ app = Flask(__name__)
 
 # ------------------ Static Key Store ------------------
 STATIC_KEYS = {
-    "@owner": {"expiry": "2026-08-17"},   # Updated expiry
+    "@owner": {"expiry": "2026-08-18"},   # Updated expiry
     "DEMO2DAY": {"expiry": "2026-04-25"},
     "OWNER@Z4X_Silent_Boy": {"expiry": "none"}
 }
